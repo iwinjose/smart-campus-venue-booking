@@ -1,4 +1,7 @@
+import hashlib
+import hmac
 import random
+import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -12,6 +15,24 @@ DB_PATH = Path(__file__).resolve().parent / "christ_venues.db"
 def now_ist() -> datetime:
     """Return current CHRIST University (IST, UTC+5:30) local time as naive datetime."""
     return datetime.now(IST).replace(tzinfo=None)
+
+
+def hash_password(password: str, salt: str | None = None) -> str:
+    """Return salted PBKDF2-HMAC-SHA256 hash in 'salt$digest' format."""
+    salt = salt or secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000
+    ).hex()
+    return f"{salt}${digest}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    """Verify plaintext password against stored 'salt$digest' hash."""
+    if "$" not in stored_hash:
+        return False
+    salt, expected = stored_hash.split("$", 1)
+    candidate = hash_password(password, salt).split("$", 1)[1]
+    return hmac.compare_digest(candidate, expected)
 
 TV_ITEM_NAME = "65-inch Portable Smart TV (on Stand)"
 MIC_ITEM_NAME = "Wireless UHF Collar & Hand Mics"
@@ -33,6 +54,13 @@ EQUIPMENT_SEED = [
     (TV_ITEM_NAME, "Display", 8),
     (MIC_ITEM_NAME, "Audio", 15),
     (PA_ITEM_NAME, "Audio", 5),
+]
+
+USERS_SEED = [
+    ("student", "student123", "Iwin Jose (2647126)", "student", "Dept. of Computer Science"),
+    ("faculty", "faculty123", "Dr. Faculty Coordinator", "faculty", "Dept. of Computer Science"),
+    ("placement", "faculty123", "Prof. Placement Officer", "faculty", "Placement Cell"),
+    ("approver", "approver123", "IT & Dean Office Approver", "approver", "Central IT & Admin Office"),
 ]
 
 
@@ -80,11 +108,13 @@ def _seed_sample_bookings(cur: sqlite3.Cursor) -> None:
             1,
             "Dispatched",
             created_ts,
+            "student",
+            "student",
         ),
         (
             "24° Shift Hackathon Tech Dry-Run",
             "Dept. of Computer Science",
-            "Hackathon Organizers",
+            "Iwin Jose (2647126)",
             "Skyview",
             today_str,
             "14:00",
@@ -94,11 +124,13 @@ def _seed_sample_bookings(cur: sqlite3.Cursor) -> None:
             1,
             "Approved",
             created_ts,
+            "student",
+            "student",
         ),
         (
             "Guest Lecture: Cloud Native Security",
             "Dept. of Computer Science",
-            "Faculty Coordinator",
+            "Dr. Faculty Coordinator",
             "Block II Seminar Hall",
             today_str,
             "11:00",
@@ -108,11 +140,13 @@ def _seed_sample_bookings(cur: sqlite3.Cursor) -> None:
             0,
             "Pending",
             created_ts,
+            "faculty",
+            "faculty",
         ),
         (
             "Placement Pre-Talk: Cloud & AI Engineering",
             "Placement Cell",
-            "Placement Officer",
+            "Prof. Placement Officer",
             "Main Auditorium",
             today_str,
             "09:30",
@@ -122,6 +156,8 @@ def _seed_sample_bookings(cur: sqlite3.Cursor) -> None:
             2,
             "Approved",
             created_ts,
+            "placement",
+            "faculty",
         ),
         (
             "CSA Orientation & Volunteer Meet",
@@ -136,11 +172,13 @@ def _seed_sample_bookings(cur: sqlite3.Cursor) -> None:
             1,
             "Pending",
             created_ts,
+            "student",
+            "student",
         ),
         (
             "MCA AI & Cloud Mini-Symposium",
             "Dept. of Computer Science",
-            "Faculty Coordinator",
+            "Dr. Faculty Coordinator",
             "Skyview",
             tomorrow_str,
             "10:00",
@@ -150,6 +188,8 @@ def _seed_sample_bookings(cur: sqlite3.Cursor) -> None:
             1,
             "Approved",
             created_ts,
+            "faculty",
+            "faculty",
         ),
         (
             "SWO Inter-Department Debate Prelims",
@@ -164,6 +204,8 @@ def _seed_sample_bookings(cur: sqlite3.Cursor) -> None:
             1,
             "Pending",
             created_ts,
+            "student",
+            "student",
         ),
         (
             "GATEWAYS 2026 Inauguration Rehearsal",
@@ -178,6 +220,8 @@ def _seed_sample_bookings(cur: sqlite3.Cursor) -> None:
             2,
             "Approved",
             created_ts,
+            "student",
+            "student",
         ),
     ]
 
@@ -185,8 +229,9 @@ def _seed_sample_bookings(cur: sqlite3.Cursor) -> None:
         """
         INSERT INTO bookings (
             event_title, department, organizer, venue_name, booking_date,
-            start_time, end_time, smart_tv_qty, mic_qty, pa_system_qty, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            start_time, end_time, smart_tv_qty, mic_qty, pa_system_qty,
+            status, created_at, booked_by, requester_role
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         sample_bookings,
     )
@@ -221,6 +266,19 @@ def init_db() -> None:
 
     cur.execute(
         """
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            full_name TEXT NOT NULL,
+            role TEXT NOT NULL CHECK(role IN ('student', 'faculty', 'approver')),
+            department TEXT NOT NULL
+        )
+        """
+    )
+
+    cur.execute(
+        """
         CREATE TABLE IF NOT EXISTS bookings (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             event_title TEXT NOT NULL,
@@ -234,10 +292,34 @@ def init_db() -> None:
             mic_qty INTEGER DEFAULT 0,
             pa_system_qty INTEGER DEFAULT 0,
             status TEXT DEFAULT 'Pending',
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            booked_by TEXT DEFAULT '',
+            requester_role TEXT DEFAULT 'student'
         )
         """
     )
+
+    # Safe schema migration for existing SQLite databases
+    existing_cols = {
+        row["name"] for row in cur.execute("PRAGMA table_info(bookings)").fetchall()
+    }
+    if "booked_by" not in existing_cols:
+        cur.execute("ALTER TABLE bookings ADD COLUMN booked_by TEXT DEFAULT ''")
+    if "requester_role" not in existing_cols:
+        cur.execute("ALTER TABLE bookings ADD COLUMN requester_role TEXT DEFAULT 'student'")
+
+    cur.execute("SELECT COUNT(*) FROM users")
+    if cur.fetchone()[0] == 0:
+        cur.executemany(
+            """
+            INSERT INTO users (username, password_hash, full_name, role, department)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            [
+                (u, hash_password(pw), name, role, dept)
+                for u, pw, name, role, dept in USERS_SEED
+            ],
+        )
 
     cur.execute("SELECT COUNT(*) FROM venues")
     if cur.fetchone()[0] == 0:
@@ -368,6 +450,71 @@ def check_conflicts_and_stock(
     return True, "Slot and movable AV equipment verified available!"
 
 
+def authenticate_user(
+    username: str, password: str, expected_role: str | None = None
+) -> dict | None:
+    """Validate credentials (and optional role portal). Returns user dict or None."""
+    clean_user = username.strip().lower()
+    if not clean_user or not password:
+        return None
+    conn = get_connection()
+    cur = conn.cursor()
+    row = cur.execute(
+        "SELECT id, username, password_hash, full_name, role, department FROM users WHERE LOWER(username) = ?",
+        (clean_user,),
+    ).fetchone()
+    conn.close()
+    if not row:
+        return None
+    if expected_role and row["role"] != expected_role:
+        return None
+    if not verify_password(password, row["password_hash"]):
+        return None
+    return {
+        "id": int(row["id"]),
+        "username": row["username"],
+        "full_name": row["full_name"],
+        "role": row["role"],
+        "department": row["department"],
+    }
+
+
+def register_user(
+    username: str,
+    password: str,
+    full_name: str,
+    role: str,
+    department: str,
+) -> tuple[bool, str]:
+    """Register a new Student or Faculty account."""
+    clean_user = username.strip().lower()
+    if role not in ("student", "faculty"):
+        return False, "Self-registration is available for Student and Faculty accounts only."
+    if len(clean_user) < 3 or " " in clean_user:
+        return False, "Username must be at least 3 characters with no spaces."
+    if len(password) < 4:
+        return False, "Password must be at least 4 characters."
+    if not full_name.strip():
+        return False, "Please enter your full name."
+
+    conn = get_connection()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            INSERT INTO users (username, password_hash, full_name, role, department)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (clean_user, hash_password(password), full_name.strip(), role, department),
+        )
+        conn.commit()
+    except sqlite3.IntegrityError:
+        conn.close()
+        return False, f"Username '{clean_user}' is already registered. Try another one."
+    conn.close()
+    return True, f"Account created for {full_name.strip()}! You can sign in now."
+
+
 def add_booking(
     event_title: str,
     department: str,
@@ -380,6 +527,8 @@ def add_booking(
     mic_qty: int,
     pa_qty: int,
     status: str = "Pending",
+    booked_by: str = "",
+    requester_role: str = "student",
 ) -> int:
     conn = get_connection()
     cur = conn.cursor()
@@ -387,8 +536,9 @@ def add_booking(
         """
         INSERT INTO bookings (
             event_title, department, organizer, venue_name, booking_date,
-            start_time, end_time, smart_tv_qty, mic_qty, pa_system_qty, status, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            start_time, end_time, smart_tv_qty, mic_qty, pa_system_qty,
+            status, created_at, booked_by, requester_role
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
         (
             event_title.strip(),
@@ -403,6 +553,8 @@ def add_booking(
             int(pa_qty),
             status,
             now_ist().strftime("%Y-%m-%d %H:%M:%S"),
+            booked_by.strip().lower(),
+            requester_role,
         ),
     )
     booking_id = cur.lastrowid
@@ -419,15 +571,38 @@ def update_booking_status(booking_id: int, new_status: str) -> None:
     conn.close()
 
 
+def cancel_own_booking(booking_id: int, username: str) -> tuple[bool, str]:
+    """Allow a student or faculty member to cancel their own pending/approved booking."""
+    conn = get_connection()
+    cur = conn.cursor()
+    row = cur.execute(
+        "SELECT id, booked_by, status, event_title FROM bookings WHERE id = ?",
+        (int(booking_id),),
+    ).fetchone()
+    if not row:
+        conn.close()
+        return False, "Booking not found."
+    if row["booked_by"].lower() != username.strip().lower():
+        conn.close()
+        return False, "You can only cancel your own bookings."
+    if row["status"] not in ("Pending", "Approved"):
+        conn.close()
+        return False, f"Cannot cancel a booking that is already '{row['status']}'."
+    cur.execute("UPDATE bookings SET status = 'Rejected' WHERE id = ?", (int(booking_id),))
+    conn.commit()
+    conn.close()
+    return True, f"Cancelled '{row['event_title']}'."
+
+
 def simulate_incoming_request(target_date: str) -> tuple[bool, str]:
     """Generate and insert a realistic non-conflicting incoming booking request for live demos."""
     templates = [
-        ("MCA Project Review Panel", "Dept. of Computer Science", "Dr. Faculty Panel"),
-        ("CAPS Technical Writing Workshop", "CAPS (Centre for Academic & Professional Support)", "CAPS Mentor Team"),
-        ("SWO Fest Stage Coordination", "SWO (Student Welfare Office)", "SWO Student Council"),
-        ("FinTech Case Study Pitch", "Dept. of Commerce & Management", "Commerce Association"),
-        ("AI Research Colloquium", "Dept. of Computer Science", "R&D Research Cell"),
-        ("Mock Interview Drive", "Placement Cell", "Student Placement Reps"),
+        ("MCA Project Review Panel", "Dept. of Computer Science", "Dr. Faculty Coordinator", "faculty", "faculty"),
+        ("CAPS Technical Writing Workshop", "CAPS (Centre for Academic & Professional Support)", "CAPS Mentor Team", "student", "student"),
+        ("SWO Fest Stage Coordination", "SWO (Student Welfare Office)", "SWO Student Council", "student", "student"),
+        ("FinTech Case Study Pitch", "Dept. of Commerce & Management", "Commerce Association", "student", "student"),
+        ("AI Research Colloquium", "Dept. of Computer Science", "Dr. Faculty Coordinator", "faculty", "faculty"),
+        ("Mock Interview Drive", "Placement Cell", "Prof. Placement Officer", "placement", "faculty"),
     ]
     candidate_slots = [
         ("08:00", "09:30"),
@@ -452,7 +627,7 @@ def simulate_incoming_request(target_date: str) -> tuple[bool, str]:
             req_tv = min(random.randint(0, 2), slot["avail_tv"])
             req_mic = min(random.randint(1, 3), slot["avail_mic"])
             req_pa = min(random.randint(0, 1), slot["avail_pa"])
-            title, dept, org = templates[0]
+            title, dept, org, uname, r_role = templates[0]
             booking_id = add_booking(
                 title,
                 dept,
@@ -465,6 +640,8 @@ def simulate_incoming_request(target_date: str) -> tuple[bool, str]:
                 req_mic,
                 req_pa,
                 status="Pending",
+                booked_by=uname,
+                requester_role=r_role,
             )
             return True, f"Simulated Request #{booking_id}: '{title}' for {venue} ({s_time}–{e_time})."
 
